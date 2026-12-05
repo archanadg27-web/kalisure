@@ -1,0 +1,29 @@
+# KaliSure - software-only research prototype (screening aid, not a diagnosis)
+# Install:  pip install -r requirements.txt
+# Versions are minimums, not pins; pin exact versions (pip freeze) before you submit the paper.
+
+numpy>=1.26
+scipy>=1.11
+pandas>=2.1
+scikit-learn>=1.4
+pyyaml>=6.0
+
+# ECG I/O and signal processing (Stage 1 / 2)
+wfdb>=4.1            # reads PTB-XL / MIMIC-IV-ECG WFDB records
+neurokit2>=0.2.7     # R-peak / T-wave delineation (Stage 2)
+
+# Deep learning + explainability (Stage 5 / 7)
+torch>=2.2           # install the CPU or CUDA build that matches your machine
+captum>=0.7          # Integrated Gradients
+
+# Figures + dashboard (Stage 8 / 9 / 10)
+plotly>=5.18
+kaleido>=0.2.1       # static PNG/SVG/PDF export of Plotly figures (Stage 10)
+matplotlib>=3.8
+streamlit>=1.30
+
+# Tests
+pytest>=7.4
+
+# Optional: MAPIE for cross-checking your own conformal code (you implement it yourself)
+# mapie>=0.8
