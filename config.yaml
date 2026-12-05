@@ -1,0 +1,166 @@
+# KaliSure configuration.  One file, so every stage reads the same settings.
+# Paths are relative to the project root unless absolute.
+
+project:
+  name: KaliSure
+  seed: 42                       # single seed used for splits, synthetic data, training
+
+data:
+  # Which data source to use: synthetic | ptbxl | mimic
+  #   synthetic = fully simulated ECGs + simulated potassium   (pipeline tests, public demo)
+  #   ptbxl     = real PTB-XL ECGs + SIMULATED potassium       (pipeline tests only)
+  #   mimic     = MIMIC-IV-ECG + real lab potassium            (stub until you have access)
+  source: synthetic
+
+  paths:
+    ptbxl_root: data/raw/ptb-xl
+    mimic_ecg_root: data/raw/mimic-iv-ecg
+    mimic_hosp_root: data/raw/mimic-iv/hosp   # contains labevents.csv.gz, diagnoses_icd.csv.gz
+
+  ptbxl:
+    sampling_rate: 100           # 100 (records100, small) or 500 (records500, large)
+    max_records: 2000            # subsample whole patients to keep laptops fast; null = all
+
+  synthetic:                     # also used to simulate labs for PTB-XL
+    n_patients: 1000             # ~1,400 linked ECGs, ~130 "severe" - enough for later stages
+    ecgs_per_patient: [1, 4]     # min, max (inclusive)
+    fs: 500                      # Hz; matches MIMIC-IV-ECG (500 Hz, 10 s)
+    duration_s: 10
+    noise_level: 1.0             # multiplier on baseline wander / powerline / white noise
+    lab_noise_sd: 0.1            # mEq/L; label noise between "true" K and measured lab K
+    frac_no_lab: 0.15            # fraction of ECGs with no simulated lab at all
+    lab_offset_hours_max: 3.0    # simulated lab drawn within +/- this many hours of the ECG
+
+  mimic:                         # used by the stub; VERIFY every item against your MIMIC version
+    potassium_itemids: [50971, 50822]   # chemistry + blood-gas potassium; check d_labitems.csv.gz
+    ckd_icd10_prefix: "N18"
+    ckd_icd9_prefix: "585"
+
+linking:                         # ECG <-> potassium lab linking
+  window_hours_before: 2.0       # lab may be drawn up to this long BEFORE the ECG
+  window_hours_after: 2.0        # ... or this long AFTER it
+  valid_range: [1.5, 10.0]       # mEq/L; labs outside are treated as errors and ignored
+
+labels:
+  severe_threshold: 6.0          # mEq/L, severe hyperkalemia
+  # Four severity classes with no gaps:
+  #   0: K < 3.5 | 1: 3.5 <= K <= 5.0 | 2: 5.0 < K < 6.0 | 3: K >= 6.0
+  severity_edges: [3.5, 5.0, 6.0]
+
+results:
+  dir: results                   # synthetic-label results go to results/SYNTHETIC/
+
+# ---------------------------------------------------------------------------------------------
+# Stage 2: preprocessing, quality screening, T-wave detection
+# NOTE: every threshold below is a PLACEHOLDER chosen on synthetic ECGs. Re-check them on real
+# ECGs (PTB-XL, then MIMIC) by looking at the ECGs that get rejected, and report your final values.
+# ---------------------------------------------------------------------------------------------
+preprocessing:
+  target_fs: 250                 # Hz, every ECG is resampled to this rate
+  duration_s: 10                 # every ECG is cropped / zero-padded to this length
+  bandpass:
+    low_hz: 0.5                  # removes baseline wander (higher = more T-wave/ST distortion)
+    high_hz: 40.0                # removes muscle noise + 50/60 Hz mains
+    order: 4                     # applied forwards AND backwards (zero phase) -> effective order 8
+  r_peak_lead: II                # lead used to find heartbeats for quality screening
+
+quality:
+  flatline_ptp_mv: 0.05          # lead is "flat" if its (1st-99th percentile) range is below this
+  max_abs_mv: 5.0                # lead is "extreme" if it swings more than this from its median
+  noise_ratio_max: 0.10          # lead is "noisy" if >40 Hz noise RMS / signal range exceeds this
+  template_corr_min: 0.70        # lead is "irregular" if its beats correlate < this with the median beat
+  min_beats: 4
+  hr_range_bpm: [30, 200]
+  # Same ECGs must be used for 12-lead, Lead I and Lead II (RQ1 compares them), so the rule is
+  # decided ONCE on the whole ECG: both required leads must be good, and not too many leads bad.
+  required_leads: [I, II]
+  max_bad_lead_fraction: 0.25    # <= 0.25 means up to 3 of 12 leads may be bad (the two required leads must still be good)
+
+twave:
+  method: dwt                    # neurokit2 delineation method
+  min_duration_s: 0.08           # a T-wave window outside [min, max] duration is rejected
+  max_duration_s: 0.60
+  min_onset_after_r_s: 0.04      # T onset must come at least this long after the R peak
+
+# ---------------------------------------------------------------------------------------------
+# Stage 3: patient-level splits
+# ---------------------------------------------------------------------------------------------
+splits:
+  fractions: {train: 0.6, calibration: 0.2, test: 0.2}   # fractions of PATIENTS (must sum to 1)
+  # Patients are grouped by their WORST severity class before splitting, so every split gets a
+  # share of patients who had severe hyperkalemia. Without this, a rare class can end up missing.
+  min_severe_ecgs_warn: 30       # warn if calibration or test has fewer severe ECGs than this
+
+# ---------------------------------------------------------------------------------------------
+# Stage 4: T-wave feature baseline (answers RQ4: does a deep model beat simple T-wave features?)
+# ---------------------------------------------------------------------------------------------
+features:
+  # Isoelectric reference for amplitudes: median signal in this window relative to each R peak (s).
+  # Default = the end of the PR segment, just before the QRS. A first guess; check on real ECGs.
+  baseline_window_s: [-0.10, -0.06]
+  reference_lead: II            # leads other than I and II are measured inside windows found on this lead
+  min_r_amp_mv: 0.05            # T/R amplitude ratio is left empty if the R wave is smaller than this
+
+baseline:
+  max_iter: 150                 # gradient boosting rounds (fixed: no early stopping on a random split)
+  tune: true                    # small grid, patient-grouped cross-validation INSIDE the train split
+  cv_folds: 3
+  grid:                         # (max_depth, max_leaf_nodes, learning_rate)
+    - {max_depth: 2,    max_leaf_nodes: 4,  learning_rate: 0.05}
+    - {max_depth: 3,    max_leaf_nodes: 8,  learning_rate: 0.05}
+    - {max_depth: 3,    max_leaf_nodes: 8,  learning_rate: 0.10}
+    - {max_depth: null, max_leaf_nodes: 15, learning_rate: 0.05}
+
+# ---------------------------------------------------------------------------------------------
+# Stage 5: deep model (lightweight 1D residual network, two outputs: potassium + severe probability)
+# ---------------------------------------------------------------------------------------------
+deep:
+  model:
+    stem_channels: 24
+    channels: [32, 64, 96, 128]   # one residual block per entry
+    strides: [2, 2, 2, 1]         # total downsampling 2 (stem) * 8 = 16x -> 2500 samples become 157
+    kernel: 7
+    dropout: 0.2
+    attention: none               # none = average+max pooling | pool = learned attention pooling over time
+  train:
+    max_epochs: 60
+    batch_size: 64
+    lr: 0.001
+    weight_decay: 0.01
+    patience: 12                  # early stopping: stop after this many epochs without validation improvement
+    lr_patience: 5                # halve the learning rate after this many epochs without improvement
+    clip_norm: 1.0
+    val_fraction: 0.15            # share of TRAIN patients held out for early stopping (never calibration/test)
+    severe_loss_weight: 1.0       # weight of the severe-classification loss relative to the potassium loss
+    pos_weight: auto              # auto = (#not severe / #severe) in the fitting data; or a number
+    augment:
+      time_shift_s: 0.2           # random circular shift of each ECG by up to +/- this many seconds
+      noise_sd: 0.02              # Gaussian noise, in units of the per-lead standard deviation
+
+# ---------------------------------------------------------------------------------------------
+# Stage 6: split-conformal intervals and the abstention rule
+# ---------------------------------------------------------------------------------------------
+conformal:
+  alpha: 0.10                   # target miscoverage: intervals should contain the true potassium >= 90% of the time
+  max_width: 2.0                # abstain if the interval is wider than this many mEq/L (null = no width rule)
+  message: "Uncertain: order venous blood draw"
+  alphas_sweep: [0.05, 0.10, 0.20]   # stage6_check also reports these, to show the coverage/abstention trade-off
+
+# ---------------------------------------------------------------------------------------------
+# Stage 7: explainability (Integrated Gradients, T-wave masking, sanity checks)
+# ---------------------------------------------------------------------------------------------
+explain:
+  n_ecgs: 100                   # test ECGs explained (all severe ones first, up to half of this number)
+  n_steps: 32                   # Integrated Gradients path steps (check the reported convergence delta)
+  output: k                     # k = potassium estimate | logit = severe-hyperkalemia logit
+  n_sanity_ecgs: 30             # ECGs used for the weight-randomization check (it re-runs IG 6 times)
+  n_boot: 1000                  # patient-level bootstrap resamples for the confidence intervals
+  qrs_half_width_s: 0.08        # control windows must stay this far from every R peak
+
+# ---------------------------------------------------------------------------------------------
+# Stage 8: evaluation
+# ---------------------------------------------------------------------------------------------
+evaluation:
+  n_boot: 1000                  # patient-level bootstrap resamples (all models share them -> paired comparisons)
+  ci_level: 0.95
+  specificity: 0.90             # for "sensitivity at 90% specificity"
